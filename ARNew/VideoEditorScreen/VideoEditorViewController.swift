@@ -208,9 +208,126 @@ extension VideoEditorViewController {
         self.present(alert, animated: true, completion: nil)
     }
 
+    func reverseVideo() {
+        let asset = videoAsset!
+        let exportURL = generateExportUrl()
+
+        // Create and configure the asset reader
+        guard let reader = try? AVAssetReader(asset: asset) else {
+            alertErrors()
+            return
+        }
+
+        let videoTrack = asset.tracks(withMediaType: .video)[0]
+        let readerOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [String(kCVPixelBufferPixelFormatTypeKey): NSNumber(value: kCVPixelFormatType_32BGRA)])
+        if reader.canAdd(readerOutput) {
+            reader.add(readerOutput)
+        }
+
+        // Create and configure the asset writer
+        guard let writer = try? AVAssetWriter(outputURL: exportURL, fileType: .mov) else {
+            alertErrors()
+            return
+        }
+
+        let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: videoTrack.naturalSize.width, AVVideoHeightKey: videoTrack.naturalSize.height])
+        writerInput.expectsMediaDataInRealTime = false
+        if writer.canAdd(writerInput) {
+            writer.add(writerInput)
+        }
+
+        // Read samples into an array
+        reader.startReading()
+        var samples = [CMSampleBuffer]()
+        while let sample = readerOutput.copyNextSampleBuffer() {
+            samples.append(sample)
+        }
+
+        if samples.isEmpty {
+            alertErrors()
+            return
+        }
+
+        // Reverse the samples and write to the new file
+        writer.startWriting()
+        writer.startSession(at: .zero)
+
+        let reversedSamples = samples.reversed()
+        var lastPresentationTime = CMTime.zero
+
+        for sample in reversedSamples {
+            var timingInfo = CMSampleTimingInfo(
+                duration: CMSampleBufferGetDuration(sample),
+                presentationTimeStamp: lastPresentationTime,
+                decodeTimeStamp: .invalid
+            )
+
+            var newSampleBuffer: CMSampleBuffer?
+            let status = CMSampleBufferCreateCopyWithNewTiming(
+                allocator: kCFAllocatorDefault,
+                sourceSampleBuffer: sample,
+                sampleTimingEntryCount: 1,
+                sampleTimingArray: &timingInfo,
+                aSampleBufferWithNewTiming: &newSampleBuffer
+            )
+
+            if status == noErr, let newSample = newSampleBuffer {
+                while !writerInput.isReadyForMoreMediaData {
+                    Thread.sleep(forTimeInterval: 0.01) // Avoid busy-waiting
+                }
+                if writerInput.isReadyForMoreMediaData {
+                    writerInput.append(newSample)
+                    lastPresentationTime = CMTimeAdd(lastPresentationTime, CMSampleBufferGetDuration(sample))
+                }
+            } else {
+                print("Failed to create sample buffer with new timing. Status: \(status)")
+                writer.cancelWriting()
+                DispatchQueue.main.async {
+                    self.alertErrors()
+                }
+                return
+            }
+        }
+
+        writerInput.markAsFinished()
+        writer.finishWriting {
+            DispatchQueue.main.async {
+                if writer.status == .completed {
+                    self.exportDidComplete(exportURL: exportURL, doneEditing: false)
+                } else {
+                    print("Video reversing failed with status: \(writer.status.rawValue), error: \(String(describing: writer.error))")
+                    self.alertErrors()
+                }
+            }
+        }
+    }
+
     @objc func snapShotButtonTapped() {
         pauseVideo()
-        alertNotAvailable()
+        let currentTime = videoPlayerView.player.currentTime()
+        let imageGenerator = AVAssetImageGenerator(asset: videoAsset)
+        imageGenerator.appliesPreferredTrackTransform = true
+
+        imageGenerator.generateCGImagesAsynchronously(forTimes: [NSValue(time: currentTime)]) { (requestedTime, cgImage, actualTime, result, error) in
+            if let image = cgImage {
+                let uiImage = UIImage(cgImage: image)
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest.creationRequestForAsset(from: uiImage)
+                }, completionHandler: { (success, error) in
+                    DispatchQueue.main.async {
+                        if success {
+                            let alert = UIAlertController(title: "Success", message: "Snapshot saved to photo library.", preferredStyle: .alert)
+                            alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
+                            self.present(alert, animated: true, completion: nil)
+                        } else {
+                            let alert = UIAlertController(title: "Error", message: "Could not save snapshot.", preferredStyle: .alert)
+                            alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
+                            self.present(alert, animated: true, completion: nil)
+                        }
+                    }
+                })
+            }
+        }
     }
 
     @objc func doneButtonTapped() {
@@ -251,7 +368,7 @@ extension VideoEditorViewController: UINavigationControllerDelegate, UIImagePick
             changeSpeedTapped()
         } else if selectedItem == 4 {
             // Reverse
-            alertNotAvailable()
+            reverseVideo()
         } else if selectedItem == 5 {
 
 
