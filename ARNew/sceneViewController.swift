@@ -13,7 +13,7 @@ import Foundation
 import AVKit
 import MobileCoreServices
 
-class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate  {
+class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate  {
     
    
     
@@ -23,8 +23,7 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
     
     //MARK: Declaration
     
-    // For rotataion of videonode
-    var currentAngleY: Float = 0.0
+    var initialRotation: Float = 0.0
     
     //MARK: Position Center
     let position = CGPoint()
@@ -53,7 +52,17 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
     
     
     // Create SceneKit videoNode to hold the spritekit scene.
-    let videoNode = SCNNode()
+    var videoNodes = [SCNNode]()
+    var selectedNode: SCNNode? {
+        didSet {
+            if let oldNode = oldValue {
+                unhighlightNode(oldNode)
+            }
+            if let newNode = selectedNode {
+                highlightNode(newNode)
+            }
+        }
+    }
     
     
     
@@ -78,6 +87,15 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
         btn.tag = 0
         return btn
         
+    }()
+
+    //select video UIButton
+    lazy var selectVideoButton: UIButton = {
+        let btn = UIButton(type: .custom)
+        btn.setImage(UIImage(named: "gallery"), for: .normal)
+        btn.frame = CGRect(x: 0, y: 0, width: 60, height: 60)
+        btn.center = CGPoint(x: UIScreen.main.bounds.width / 2, y: UIScreen.main.bounds.height * 0.10)
+        return btn
     }()
     
     //MARK:Declaration UIButton For pausing a video recording
@@ -239,13 +257,55 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
         planeNode.position = SCNVector3(x, y, z)
     }
     
+    var selectedVideoURL: URL?
+
+    @objc func selectVideo() {
+        let picker = UIImagePickerController()
+        picker.delegate = self
+        picker.sourceType = .photoLibrary
+        picker.mediaTypes = [kUTTypeMovie as String]
+        present(picker, animated: true, completion: nil)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey : Any]) {
+        if let url = info[.mediaURL] as? URL {
+            selectedVideoURL = url
+        }
+        picker.dismiss(animated: true, completion: nil)
+    }
+
     //MARK: addShipToSceneView Video On the Scene
     
+    func highlightNode(_ node: SCNNode) {
+        let material = node.geometry?.firstMaterial
+        material?.emission.contents = UIColor.yellow
+    }
+
+    func unhighlightNode(_ node: SCNNode) {
+        let material = node.geometry?.firstMaterial
+        material?.emission.contents = UIColor.black
+    }
+
     @objc func addVideoToarView(withGestureRecognizer recognizer: UIGestureRecognizer) {
         let tapLocation = recognizer.location(in: arView)
-        let hitTestResults = arView.hitTest(tapLocation, types:.existingPlaneUsingExtent)
         
-        guard let hitTestResult = hitTestResults.first else { return }
+        // Select a node if the tap hits one
+        let hitTestOptions: [SCNHitTestOption: Any] = [.boundingBoxOnly: true]
+        let hitTestResultsNodes = arView.hitTest(tapLocation, options: hitTestOptions)
+        if let hitTestResultNode = hitTestResultsNodes.first {
+            if let node = hitTestResultNode.node as? SCNNode {
+                if videoNodes.contains(node) {
+                    selectedNode = node
+                    return
+                }
+            }
+        }
+
+        let hitTestResults = arView.hitTest(tapLocation, types:.existingPlaneUsingExtent)
+        guard let hitTestResult = hitTestResults.first else {
+            selectedNode = nil
+            return
+        }
         let translation = hitTestResult.worldTransform.translation
         let x = translation.x
         let y = translation.y
@@ -253,25 +313,30 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
         
         //Video Begin
         // Get Video URL and create AV Player
-        let filePath = Bundle.main.path(forResource: "simple", ofType: "mp4")
-        let videoURL = NSURL(fileURLWithPath: filePath!)
-        let player = AVPlayer(url: videoURL as URL)
+        guard let videoURL = selectedVideoURL else {
+            let alert = UIAlertController(title: "Error", message: "Please select a video first.", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default, handler: nil))
+            present(alert, animated: true, completion: nil)
+            return
+        }
+        let player = AVPlayer(url: videoURL)
         
+        let newVideoNode = SCNNode()
         // Set geometry of the SceneKit node to be a plane, and rotate it to be flat with the image
-        videoNode.geometry = SCNPlane(width: 0.9,
+        newVideoNode.geometry = SCNPlane(width: 0.9,
                                       height:0.9)
         
         
         
-        videoNode.position = SCNVector3(x,y,z)
+        newVideoNode.position = SCNVector3(x,y,z)
         //Set the video AVPlayer as the contents of the video node's material.
-        videoNode.geometry?.firstMaterial?.diffuse.contents = player
-        videoNode.geometry?.firstMaterial?.isDoubleSided = true
+        newVideoNode.geometry?.firstMaterial?.diffuse.contents = player
+        newVideoNode.geometry?.firstMaterial?.isDoubleSided = true
         
         // Alpha transparancy stuff
         let chromaKeyMaterial = ChromaKeyMaterial()
         chromaKeyMaterial.diffuse.contents = player
-        videoNode.geometry!.materials = [chromaKeyMaterial]
+        newVideoNode.geometry!.materials = [chromaKeyMaterial]
         
         //video does not start without delaying the player
         //playing the video before just results in [SceneKit] Error: Cannot get pixel buffer (CVPixelBufferRef)
@@ -288,8 +353,8 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
         
         
         //Video End
-        
-        arView.scene.rootNode.addChildNode(videoNode)
+        videoNodes.append(newVideoNode)
+        arView.scene.rootNode.addChildNode(newVideoNode)
     }
     
     
@@ -305,11 +370,12 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
     /// - Parameter gesture: UIPinchGestureRecognizer
     @objc func scalePiece(_ gesture  : UIPinchGestureRecognizer) {
         
+        guard let nodeToScale = selectedNode else { return }
         if gesture.state == .changed {
-            let pinchScaleX: CGFloat = gesture.scale * CGFloat((videoNode.scale.x))
-            let pinchScaleY: CGFloat = gesture.scale * CGFloat((videoNode.scale.y))
-            let pinchScaleZ: CGFloat = gesture.scale * CGFloat((videoNode.scale.z))
-            videoNode.scale = SCNVector3Make(Float(pinchScaleX), Float(pinchScaleY),Float(pinchScaleZ))
+            let pinchScaleX: CGFloat = gesture.scale * CGFloat((nodeToScale.scale.x))
+            let pinchScaleY: CGFloat = gesture.scale * CGFloat((nodeToScale.scale.y))
+            let pinchScaleZ: CGFloat = gesture.scale * CGFloat((nodeToScale.scale.z))
+            nodeToScale.scale = SCNVector3Make(Float(pinchScaleX), Float(pinchScaleY),Float(pinchScaleZ))
             
             gesture.scale = 1
             
@@ -323,7 +389,7 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
     
     /// Removes Node on SCNNode
     ///
-    /// - Parameter:UILongPressGestureRecognizer
+    /// - Parameter:UILongPressG/Users/jules/README.mdestureRecognizer
     @objc func removeNode(removegestureRecognize : UILongPressGestureRecognizer){
         
         if removegestureRecognize.state != .began {
@@ -339,7 +405,10 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
         }
         
         let hitResult: SCNHitTestResult? = result.first
-        hitResult?.node.parent?.removeFromParentNode()
+        if let nodeToRemove = hitResult?.node {
+            nodeToRemove.removeFromParentNode()
+            videoNodes.removeAll { $0 == nodeToRemove }
+        }
         
     }
     
@@ -349,9 +418,28 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
     ///
     /// - Parameter:UIPanGestureRecognizer
     @objc func moveNode(gestureRecognizer : UIPanGestureRecognizer){
-        
-        
-        
+        guard let nodeToMove = selectedNode else { return }
+        if gestureRecognizer.state == .changed {
+            let location = gestureRecognizer.location(in: arView)
+            let hitTestResults = arView.hitTest(location, types: .existingPlaneUsingExtent)
+            if let hitTestResult = hitTestResults.first {
+                let translation = hitTestResult.worldTransform.translation
+                if nodeToMove.parent != nil {
+                    nodeToMove.position = SCNVector3(translation.x, translation.y, translation.z)
+                }
+            }
+        }
+    }
+
+    @objc func rotateNode(_ gesture: UIRotationGestureRecognizer) {
+        guard let nodeToRotate = selectedNode else { return }
+        if gesture.state == .began {
+            initialRotation = nodeToRotate.eulerAngles.y
+        }
+        if gesture.state == .changed {
+            let rotation = Float(gesture.rotation)
+            nodeToRotate.eulerAngles.y = initialRotation + rotation
+        }
     }
     
     //MARK: Reset Scene
@@ -362,45 +450,11 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
     func resetScene(){
         
         arView.session.pause()
+        for node in videoNodes {
+            node.removeFromParentNode()
+        }
+        videoNodes.removeAll()
         arView.session.run(configuration, options: [.removeExistingAnchors,.resetTracking])
-    }
-    
-    //Add Video On Screen
-    @objc func addVideo(){
-        // Get Video URL and create AV Player
-        let filePath = Bundle.main.path(forResource: "simple", ofType: "mp4")
-        let videoURL = NSURL(fileURLWithPath: filePath!)
-        let player = AVPlayer(url: videoURL as URL)
-        // Set geometry of the SceneKit node to be a plane, and rotate it to be flat with the image
-        videoNode.geometry = SCNPlane(width: 0.9,
-                                      height:0.9)
-        
-        
-        //Set the video AVPlayer as the contents of the video node's material.
-        videoNode.geometry?.firstMaterial?.diffuse.contents = player
-        videoNode.geometry?.firstMaterial?.isDoubleSided = true
-        
-        
-        
-        // Alpha transparancy stuff
-        let chromaKeyMaterial = ChromaKeyMaterial()
-        chromaKeyMaterial.diffuse.contents = player
-        videoNode.geometry!.materials = [chromaKeyMaterial]
-        
-        //video does not start without delaying the player
-        //playing the video before just results in [SceneKit] Error: Cannot get pixel buffer (CVPixelBufferRef)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.001) {
-            player.seek(to:CMTimeMakeWithSeconds(1, preferredTimescale: 1000))
-            player.play()
-        }
-        // Loop video
-        NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: player.currentItem, queue: .main) { _ in
-            player.seek(to: CMTime.zero)
-            player.play()
-        }
-        // Add ARAnchor node to the root node of the scene
-        self.arView.scene.rootNode.addChildNode(videoNode)
-        
     }
     
     
@@ -413,6 +467,7 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
         gifButton.addTarget(self, action: #selector(gifAction(sender:)), for: .touchUpInside)
         SettingButton.addTarget(self, action: #selector(handleResetButtonTapped), for: .touchUpInside)
         resetButton.addTarget(self, action: #selector(handleResetButtonTapped), for: .touchUpInside)
+        selectVideoButton.addTarget(self, action: #selector(selectVideo), for: .touchUpInside)
         
     }
     
@@ -426,6 +481,7 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
         view.addSubview(pauseButton)
         view.addSubview(SettingButton)
         view.addSubview(resetButton)
+        view.addSubview(selectVideoButton)
         
         
     }
@@ -460,6 +516,10 @@ class sceneViewController: UIViewController,ARSCNViewDelegate,ARSessionDelegate 
         // Add a pan gesture recognizer
         let gestureRecognize = UIPanGestureRecognizer(target: self, action: #selector(moveNode))
         arView.addGestureRecognizer(gestureRecognize)
+
+        // Add a rotation gesture recognizer
+        let rotationGestureRecognizer = UIRotationGestureRecognizer(target: self, action: #selector(rotateNode))
+        arView.addGestureRecognizer(rotationGestureRecognizer)
         
         
         //Add a pan gesture recognier For Remove Node
